@@ -42,7 +42,7 @@ namespace {
 // Constantes
 
 // Version de cet exe ; les mises à jour viennent des Releases GitHub.
-const wchar_t kVersion[] = L"1.1.0";
+const wchar_t kVersion[] = L"1.1.1";
 const wchar_t kReleasesApi[] = L"https://api.github.com/repos/Ganonduff/MonDock/releases/latest";
 const char kAssetName[] = "/MonDock.exe";
 
