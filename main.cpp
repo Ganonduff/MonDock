@@ -3029,6 +3029,11 @@ LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g_set.hideTaskbar) ApplyTaskbar();
                 UpdateHiddenStates();
                 if (++tick % 2 == 0) UpdateRecycleBadges();
+                if (tick <= 30) {  // l'ancienne version, une fois qu'elle est bien fermée
+                    std::wstring old = ExePath() + L".old";
+                    if (GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES)
+                        DeleteFileW(old.c_str());
+                }
                 if (tick % 5 == 0) {  // l'image de la fenêtre active reste à jour
                     PurgeSnapshots();
                     CaptureSnapshot(GetForegroundWindow());
@@ -3104,7 +3109,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         if (!afterUpdate || tries >= 50) return 0;
         Sleep(200);
     }
-    DeleteFileW((ExePath() + L".old").c_str());  // reste d'une mise à jour
+    DeleteFileW((ExePath() + L".old").c_str());  // reste d'une mise à jour (voir kTimerRefresh)
 
     g_inst = inst;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
