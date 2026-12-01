@@ -102,3 +102,7 @@ Fichiers : `main.cpp` (tout le code), `build.ps1`.
 
 - Pastilles des autres apps : Windows ne laisse pas un autre programme lire les petites icônes que les apps posent sur leur bouton de la barre des tâches, ni le centre de notifications. Seules la Corbeille et Outlook (lu directement) ont une pastille.
 - Se cacher aussi quand une fenêtre non agrandie (par exemple ancrée sur la moitié de l'écran) passe sur le dock.
+
+## Licence
+
+MIT : tu peux utiliser, modifier et partager ce code librement (voir [LICENSE](LICENSE)).
