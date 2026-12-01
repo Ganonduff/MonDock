@@ -24,7 +24,7 @@ Contrairement au dock de Windhawk, il ne modifie pas la barre des tâches de l'i
 - **Pastilles** : la Corbeille affiche le nombre d'éléments ; Outlook (classique) affiche le nombre de courriels non lus de la boîte de réception.
 - **Notifications** : quand un nouveau courriel arrive, ou qu'une app fait clignoter son bouton (Teams, messageries...), son icône rebondit. Si le dock était caché (fenêtre agrandie), il ressort quelques secondes pour la montrer, puis repart.
 - Une ligne sépare les apps épinglées des apps ouvertes non épinglées.
-- **Corbeille** (tout à droite, après une ligne, comme sur macOS) : son icône est vide ou pleine, avec une pastille du nombre d'éléments. Clic : *Ouvrir la corbeille* ou *Vider la corbeille* (avec le nombre et la taille ; Windows demande confirmation). Si tu utilises plutôt l'app [CorbeilleDock](https://github.com/), décoche *Corbeille dans le dock* : CorbeilleDock reste alors toujours à droite.
+- **Corbeille** (tout à droite, après une ligne, comme sur macOS) : son icône est vide ou pleine, avec une pastille du nombre d'éléments. Clic : *Ouvrir la corbeille* ou *Vider la corbeille* (avec le nombre et la taille ; Windows demande confirmation). Si tu utilises plutôt l'app [CorbeilleDock](https://github.com/Ganonduff/CorbeilleDock), décoche *Corbeille dans le dock* : CorbeilleDock reste alors toujours à droite.
 - Le dock se cache tout seul devant une app en plein écran (vidéo, jeu, présentation).
 - **Fenêtre agrandie** : quand une fenêtre est agrandie sur un écran, le dock de cet écran glisse sous le bord. Amène la souris tout en bas de l'écran (ou juste au-dessus de la barre Windows) pour le faire revenir ; il repart quand la souris s'éloigne. Il revient tout seul quand plus aucune fenêtre n'est agrandie.
 
