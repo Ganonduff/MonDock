@@ -20,6 +20,7 @@
 #include <shlwapi.h>
 #include <propsys.h>
 #include <dwmapi.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,11 @@ namespace {
 
 // ---------------------------------------------------------------------------
 // Constantes
+
+// Version de cet exe ; les mises à jour viennent des Releases GitHub.
+const wchar_t kVersion[] = L"1.1.0";
+const wchar_t kReleasesApi[] = L"https://api.github.com/repos/Ganonduff/MonDock/releases/latest";
+const char kAssetName[] = "/MonDock.exe";
 
 const wchar_t kCtrlClass[] = L"MonDockControleur";
 const wchar_t kDockClass[] = L"MonDockWindow";
@@ -85,6 +91,9 @@ enum MenuId : UINT {
     ID_QUIT,
     ID_TRASH_TOGGLE,
     ID_TRASH_DESKTOP,
+    ID_UPDATE_INSTALL,
+    ID_UPDATE_CHECK,
+    ID_UPDATE_AUTO,
     ID_WINDOW_FIRST = 1000,
 };
 const int kSizes[] = {32, 40, 48, 56, 64};
@@ -103,6 +112,7 @@ struct Settings {
     bool hideTaskbar = false;
     bool reserveSpace = true;  // seulement sans autoHide
     bool trash = true;         // corbeille intégrée, tout à droite
+    bool checkUpdates = true;  // cherche les nouvelles versions sur GitHub
 } g_set;
 
 const wchar_t kRecycleClsid[] = L"::{645FF040-5081-101B-9F08-00AA002F954E}";
@@ -160,6 +170,7 @@ struct Dock {
     bool revealed = false;       // montré par la souris au bord
     DWORD leaveTick = 0;
     bool wantHidden = false;
+    RECT bannerRect{};  // l'annonce de mise à jour (coordonnées du dock)
     DWORD peekUntil = 0;  // ressorti un moment pour une notification
     double slide = 0;  // 0 visible, 1 caché sous le bord
     // Glisser-déposer
@@ -221,6 +232,22 @@ bool IsRecycleApp(const App& a);
 const UINT WM_OUTLOOK_COUNT = WM_APP + 5;
 HANDLE g_stopEvent, g_outlookThread;
 int g_lastUnread = -1;
+
+// Mises à jour
+const UINT WM_UPDATE_FOUND = WM_APP + 6;  // lParam : UpdateInfo* (nullptr : à jour)
+const UINT WM_UPDATE_READY = WM_APP + 7;  // lParam : std::wstring* (nullptr : échec)
+const UINT_PTR kTimerUpdate = 6;
+const UINT_PTR kTimerBanner = 7;
+struct UpdateInfo {
+    std::wstring version, url;
+    bool manual = false;
+};
+std::wstring g_updateVersion, g_updateUrl;
+bool g_updateBusy = false;
+DWORD g_bannerUntil = 0;
+bool g_restartAfterUpdate = false;
+bool g_autoInstall = false;  // /maj-auto : installe sans demander
+HANDLE g_mutex;
 
 UINT g_shellMsg, g_taskbarCreatedMsg;
 int g_mmMode = 0;  // MMTaskbarMode de Windows
@@ -310,6 +337,7 @@ void LoadSettings() {
     g_set.hideTaskbar = IniInt(L"Dock", L"CacherBarreWindows", 0) != 0;
     g_set.reserveSpace = IniInt(L"Dock", L"ReserverEspace", 1) != 0;
     g_set.trash = IniInt(L"Dock", L"CorbeilleIntegree", 1) != 0;
+    g_set.checkUpdates = IniInt(L"Dock", L"VerifierMisesAJour", 1) != 0;
     g_turnedAutoHide = IniInt(L"Etat", L"AutoMasquageActive", 0) != 0;
     g_taskbarHiddenByUs = IniInt(L"Etat", L"BarreCachee", 0) != 0;
 }
@@ -323,6 +351,7 @@ void SaveSettings() {
     IniSetInt(L"Dock", L"CacherBarreWindows", g_set.hideTaskbar);
     IniSetInt(L"Dock", L"ReserverEspace", g_set.reserveSpace);
     IniSetInt(L"Dock", L"CorbeilleIntegree", g_set.trash);
+    IniSetInt(L"Dock", L"VerifierMisesAJour", g_set.checkUpdates);
 }
 
 bool UseAppBar() { return g_set.reserveSpace && !g_set.autoHide; }
@@ -946,7 +975,24 @@ void LoadIconFor(App& a) {
     auto addAumid = [&](const std::wstring& id) {
         if (IShellItem* item = AppsFolderItem(id)) sources.push_back(item);
     };
-    if (a.isTrash) addPath(kRecycleClsid);  // vide ou pleine, l'icône de Windows
+    if (a.isTrash) {
+        // L'icône vide ou pleine de Windows, choisie selon le contenu (l'image
+        // de l'élément Corbeille du shell peut rester en cache « pleine »).
+        SHQUERYRBINFO info{sizeof(info)};
+        bool full = SUCCEEDED(SHQueryRecycleBinW(nullptr, &info)) && info.i64NumItems > 0;
+        SHSTOCKICONINFO sii{sizeof(sii)};
+        if (SUCCEEDED(SHGetStockIconInfo(full ? SIID_RECYCLERFULL : SIID_RECYCLER,
+                                         SHGSI_ICONLOCATION, &sii))) {
+            HICON icon = nullptr;
+            if (SHDefExtractIconW(sii.szPath, sii.iIcon, 0, &icon, nullptr, (UINT)px) == S_OK &&
+                icon) {
+                a.icon = BitmapFromHICON(icon, px);
+                DestroyIcon(icon);
+            }
+        }
+        if (a.icon) return;
+        addPath(kRecycleClsid);
+    }
     bool launchIsPath = !a.isTrash && !a.launch.empty() && !StartsWithI(a.launch, L"aumid:");
     if (a.fromPin && launchIsPath) addPath(a.launch);
     addAumid(a.aumid);
@@ -1201,6 +1247,33 @@ void Render(Dock& d) {
                              Gdiplus::RectF(x - w, y + w + 2, w * 3, 20.0f * d.dpi / 96), &fmt,
                              &text);
             }
+        }
+
+        // Annonce d'une nouvelle version (cliquable), sur le dock principal.
+        d.bannerRect = RECT{};
+        if (d.primary && !g_updateVersion.empty() && !g_updateBusy && g_bannerUntil &&
+            (LONG)(now - g_bannerUntil) < 0) {
+            std::wstring txt = L"MonDock " + g_updateVersion +
+                               L" est disponible : clique ici pour l'installer";
+            Gdiplus::FontFamily family(L"Segoe UI");
+            Gdiplus::Font font(&family, 13.0f * d.dpi / 96.0f, Gdiplus::FontStyleBold,
+                               Gdiplus::UnitPixel);
+            Gdiplus::RectF measured;
+            g.MeasureString(txt.c_str(), -1, &font, Gdiplus::PointF(0, 0), &measured);
+            float padX = 14.0f * d.dpi / 96, padY = 6.0f * d.dpi / 96;
+            float bw = measured.Width + 2 * padX, bh = measured.Height + 2 * padY;
+            float top = bg.Y - (float)(m.base * (m.maxScale - 1)) - bh - 10.0f * d.dpi / 96;
+            Gdiplus::RectF banner((d.w - bw) / 2, std::max(0.0f, top), bw, bh);
+            Gdiplus::GraphicsPath p;
+            AddRoundRect(p, banner, bh / 2);
+            Gdiplus::SolidBrush blue(Gdiplus::Color(240, 0, 103, 192));
+            g.FillPath(&blue, &p);
+            Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
+            g.DrawString(txt.c_str(), -1, &font,
+                         Gdiplus::PointF(banner.X + padX, banner.Y + padY), &white);
+            float off = (float)(d.slide * d.slide * (3 - 2 * d.slide) * (m.reserve + 4));
+            d.bannerRect = RECT{(LONG)banner.X, (LONG)(banner.Y + off), (LONG)banner.GetRight(),
+                                (LONG)(banner.GetBottom() + off)};
         }
 
         // Bulle avec le nom de l'app survolée
@@ -2136,7 +2209,7 @@ void UpdateRecycleBadges() {
     bool changed = false;
     auto apply = [&](App& a) {
         if (a.badge == count) return;
-        if ((a.badge > 0) != (count > 0)) {  // vide <-> pleine : autre icône
+        if ((a.badge > 0) != (count > 0) && a.isTrash) {  // vide <-> pleine : autre icône
             a.icon.reset();
             a.iconTried = false;
         }
@@ -2275,6 +2348,179 @@ DWORD WINAPI OutlookThread(void*) {
     return 0;
 }
 
+// --- Mises à jour (Releases GitHub) -------------------------------------------
+
+// Télécharge une adresse https (redirections suivies) ; au plus maxBytes.
+bool HttpGet(const std::wstring& url, std::string& out, size_t maxBytes) {
+    out.clear();
+    wchar_t host[256] = L"", path[2048] = L"", extra[1024] = L"";
+    URL_COMPONENTS uc{sizeof(uc)};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = ARRAYSIZE(host);
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = ARRAYSIZE(path);
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = ARRAYSIZE(extra);
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS)
+        return false;
+    bool ok = false;
+    HINTERNET session = WinHttpOpen(L"MonDock-maj", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return false;
+    WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
+    HINTERNET conn = WinHttpConnect(session, host, uc.nPort, 0);
+    std::wstring object = std::wstring(path) + extra;
+    HINTERNET req = conn ? WinHttpOpenRequest(conn, L"GET", object.c_str(), nullptr,
+                                              WINHTTP_NO_REFERER,
+                                              WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
+                         : nullptr;
+    if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json, */*\r\n",
+                                  (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD status = 0, size = sizeof(status);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+        if (status == 200) {
+            ok = true;
+            char buf[16384];
+            DWORD read = 0;
+            while (WinHttpReadData(req, buf, sizeof(buf), &read) && read) {
+                out.append(buf, read);
+                if (out.size() > maxBytes) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (conn) WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+// La valeur texte d'une clé JSON simple ("cle":"valeur"), à partir de pos.
+std::string JsonString(const std::string& json, const std::string& key, size_t& pos) {
+    std::string pat = "\"" + key + "\"";
+    size_t k = json.find(pat, pos);
+    if (k == std::string::npos) return {};
+    size_t q1 = json.find('"', json.find(':', k + pat.size()) + 1);
+    if (q1 == std::string::npos) return {};
+    size_t q2 = json.find('"', q1 + 1);
+    if (q2 == std::string::npos) return {};
+    pos = q2 + 1;
+    return json.substr(q1 + 1, q2 - q1 - 1);
+}
+
+std::vector<int> ParseVersion(std::wstring v) {
+    std::vector<int> r;
+    int cur = -1;
+    for (wchar_t c : v) {
+        if (c >= L'0' && c <= L'9') {
+            cur = (cur < 0 ? 0 : cur) * 10 + (c - L'0');
+        } else if (cur >= 0) {
+            r.push_back(cur);
+            cur = -1;
+        }
+    }
+    if (cur >= 0) r.push_back(cur);
+    while (r.size() < 3) r.push_back(0);
+    return r;
+}
+
+DWORD WINAPI UpdateCheckThread(void* param) {
+    bool manual = param != nullptr;
+    std::string json;
+    UpdateInfo* found = nullptr;
+    if (HttpGet(kReleasesApi, json, 2 * 1024 * 1024)) {
+        size_t pos = 0;
+        std::string tag = JsonString(json, "tag_name", pos);
+        std::string url;
+        for (size_t p = 0;;) {
+            std::string u = JsonString(json, "browser_download_url", p);
+            if (u.empty()) break;
+            if (u.size() > strlen(kAssetName) &&
+                u.compare(u.size() - strlen(kAssetName), std::string::npos, kAssetName) == 0)
+                url = u;
+        }
+        std::wstring wtag(tag.begin(), tag.end()), wurl(url.begin(), url.end());
+        if (!tag.empty() && !url.empty() && ParseVersion(wtag) > ParseVersion(kVersion)) {
+            found = new UpdateInfo{wtag, wurl, manual};
+        }
+    }
+    if (found || manual) {
+        if (!found) found = new UpdateInfo{L"", L"", true};  // (à jour, ou hors ligne)
+        if (!PostMessageW(g_ctrl, WM_UPDATE_FOUND, 0, (LPARAM)found)) delete found;
+    }
+    return 0;
+}
+
+void StartUpdateCheck(bool manual) {
+    if (HANDLE t = CreateThread(nullptr, 0, UpdateCheckThread, manual ? (void*)1 : nullptr,
+                                0, nullptr))
+        CloseHandle(t);
+}
+
+DWORD WINAPI UpdateDownloadThread(void* param) {
+    std::wstring* url = (std::wstring*)param;
+    std::string data;
+    std::wstring* path = nullptr;
+    // Un vrai exe Windows (en-tête « MZ ») d'une taille raisonnable.
+    if (HttpGet(*url, data, 64 * 1024 * 1024) && data.size() > 100 * 1024 &&
+        data.compare(0, 2, "MZ") == 0) {
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring p = std::wstring(tmp) + L"MonDock-maj.exe";
+        HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            bool ok = WriteFile(f, data.data(), (DWORD)data.size(), &written, nullptr) &&
+                      written == data.size();
+            CloseHandle(f);
+            if (ok) path = new std::wstring(p);
+        }
+    }
+    delete url;
+    if (!PostMessageW(g_ctrl, WM_UPDATE_READY, 0, (LPARAM)path)) delete path;
+    return 0;
+}
+
+void InstallUpdate() {
+    if (g_updateBusy || g_updateUrl.empty()) return;
+    g_updateBusy = true;
+    g_bannerUntil = 0;
+    AnimateAll();
+    if (HANDLE t = CreateThread(nullptr, 0, UpdateDownloadThread,
+                                new std::wstring(g_updateUrl), 0, nullptr))
+        CloseHandle(t);
+    else
+        g_updateBusy = false;
+}
+
+// Remplace l'exe par la nouvelle version et redémarre. (Windows permet de
+// renommer un exe en cours d'exécution, pas de l'écraser.)
+void ApplyUpdate(const std::wstring& newExe) {
+    std::wstring exe = ExePath(), old = exe + L".old";
+    DeleteFileW(old.c_str());
+    if (!MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        MessageBoxW(nullptr,
+                    L"MonDock n'a pas pu se remplacer (dossier protégé ?).\n"
+                    L"Télécharge la nouvelle version depuis GitHub.",
+                    L"MonDock", MB_ICONWARNING);
+        return;
+    }
+    if (!MoveFileExW(newExe.c_str(), exe.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+        MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+        MessageBoxW(nullptr, L"La mise à jour n'a pas pu être installée.", L"MonDock",
+                    MB_ICONWARNING);
+        return;
+    }
+    g_restartAfterUpdate = true;
+    DestroyWindow(g_ctrl);  // la suite dans wWinMain, une fois tout fermé
+}
+
 // --- Glisser-déposer ----------------------------------------------------------
 
 // Pendant le glissement : l'icône prend la place sous la souris, les autres
@@ -2358,6 +2604,13 @@ std::wstring MenuText(std::wstring s) {
 
 HMENU BuildDockMenu() {
     HMENU dock = CreatePopupMenu();
+    if (!g_updateVersion.empty()) {
+        AppendMenuW(dock, MF_STRING | (g_updateBusy ? MF_GRAYED : 0), ID_UPDATE_INSTALL,
+                    (g_updateBusy ? L"Téléchargement de MonDock " + g_updateVersion + L"..."
+                                  : L"Installer MonDock " + g_updateVersion)
+                        .c_str());
+        AppendMenuW(dock, MF_SEPARATOR, 0, nullptr);
+    }
     HMENU sizes = CreatePopupMenu();
     for (int i = 0; i < (int)ARRAYSIZE(kSizes); i++)
         AppendMenuW(sizes, MF_STRING | (g_set.iconSize == kSizes[i] ? MF_CHECKED : 0),
@@ -2392,6 +2645,12 @@ HMENU BuildDockMenu() {
     AppendMenuW(dock, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(dock, MF_STRING, ID_EDIT_INI, L"Modifier les réglages (MonDock.ini)");
     AppendMenuW(dock, MF_STRING, ID_RELOAD, L"Recharger les réglages");
+    AppendMenuW(dock, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(dock, MF_STRING | (g_set.checkUpdates ? MF_CHECKED : 0), ID_UPDATE_AUTO,
+                L"Chercher les mises à jour automatiquement");
+    AppendMenuW(dock, MF_STRING, ID_UPDATE_CHECK,
+                (L"Chercher une mise à jour maintenant (version " + std::wstring(kVersion) + L")")
+                    .c_str());
     AppendMenuW(dock, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(dock, MF_STRING, ID_QUIT, L"Quitter MonDock");
     return dock;
@@ -2452,7 +2711,14 @@ void ShowMenu(Dock& d, int index, POINT screenPt) {
     if (!cmd) return;
 
     // (Les commandes ci-dessous peuvent recréer les docks : plus de « d » après.)
-    if (cmd == ID_TRASH_OPEN || cmd == ID_TRASH_EMPTY) {
+    if (cmd == ID_UPDATE_INSTALL) {
+        InstallUpdate();
+    } else if (cmd == ID_UPDATE_CHECK) {
+        StartUpdateCheck(true);
+    } else if (cmd == ID_UPDATE_AUTO) {
+        g_set.checkUpdates = !g_set.checkUpdates;
+        SaveSettings();
+    } else if (cmd == ID_TRASH_OPEN || cmd == ID_TRASH_EMPTY) {
         RunTrashCommand(cmd, g_ctrl);
     } else if (cmd == ID_TRASH_TOGGLE) {
         g_set.trash = !g_set.trash;
@@ -2601,6 +2867,11 @@ LRESULT CALLBACK DockProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             d->dragging = false;  // (avant ReleaseCapture : pas d'annulation)
             d->pressIndex = -1;
             if (GetCapture() == h) ReleaseCapture();
+            POINT up{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (!wasDragging && PtInRect(&d->bannerRect, up)) {
+                InstallUpdate();
+                return 0;
+            }
             if (wasDragging) {
                 d->mouseIn = false;
                 d->hover = -1;
@@ -2706,6 +2977,51 @@ LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_OUTLOOK_COUNT:
             OnOutlookCount((int)(INT_PTR)wp);
             return 0;
+        case WM_UPDATE_FOUND: {
+            std::unique_ptr<UpdateInfo> info((UpdateInfo*)lp);
+            if (info && !info->version.empty()) {
+                bool isNew = info->version != g_updateVersion;
+                g_updateVersion = info->version;
+                g_updateUrl = info->url;
+                if (isNew || info->manual) {  // annonce au-dessus du dock, 15 s
+                    g_bannerUntil = GetTickCount() + 15000;
+                    SetTimer(h, kTimerBanner, 15100, nullptr);
+                    for (auto& d : g_docks)  // (un dock caché ressort pour la montrer)
+                        if (d->primary && d->maximized && !d->hiddenFull) {
+                            d->peekUntil = g_bannerUntil;
+                            UpdateWant(*d);
+                        }
+                    AnimateAll();
+                }
+                if (g_autoInstall)
+                    InstallUpdate();
+                else if (info->manual &&
+                    MessageBoxW(nullptr,
+                                (L"MonDock " + g_updateVersion + L" est disponible (tu as la " +
+                                 kVersion + L").\n\nL'installer maintenant ?")
+                                    .c_str(),
+                                L"MonDock", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+                    InstallUpdate();
+            } else if (info && info->manual) {
+                MessageBoxW(nullptr,
+                            (L"MonDock est à jour (version " + std::wstring(kVersion) +
+                             L").\n\n(Ou GitHub n'a pas pu être joint.)")
+                                .c_str(),
+                            L"MonDock", MB_ICONINFORMATION);
+            }
+            return 0;
+        }
+        case WM_UPDATE_READY: {
+            std::unique_ptr<std::wstring> path((std::wstring*)lp);
+            g_updateBusy = false;
+            if (path)
+                ApplyUpdate(*path);
+            else
+                MessageBoxW(nullptr, L"La mise à jour n'a pas pu être téléchargée.", L"MonDock",
+                            MB_ICONWARNING);
+            AnimateAll();
+            return 0;
+        }
         case WM_TIMER:
             if (wp == kTimerRefresh) {
                 static int tick = 0;
@@ -2717,6 +3033,13 @@ LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     PurgeSnapshots();
                     CaptureSnapshot(GetForegroundWindow());
                 }
+            } else if (wp == kTimerUpdate) {
+                // Au démarrage (après 20 s), puis toutes les 12 heures.
+                SetTimer(h, kTimerUpdate, 12 * 60 * 60 * 1000, nullptr);
+                if (g_set.checkUpdates) StartUpdateCheck(false);
+            } else if (wp == kTimerBanner) {
+                KillTimer(h, kTimerBanner);
+                AnimateAll();  // l'annonce disparaît
             } else if (wp == kTimerSnap) {
                 KillTimer(h, kTimerSnap);
                 CaptureSnapshot(GetForegroundWindow());
@@ -2770,8 +3093,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         if (HWND h = FindWindowW(kCtrlClass, nullptr)) PostMessageW(h, WM_CLOSE, 0, 0);
         return 0;
     }
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"MonDock_UneSeuleFois");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    // Après une mise à jour, l'ancienne version finit de se fermer : on l'attend.
+    bool afterUpdate = cmdLine && wcsstr(cmdLine, L"/apres-maj");
+    g_autoInstall = cmdLine && wcsstr(cmdLine, L"/maj-auto");
+    for (int tries = 0;; tries++) {
+        g_mutex = CreateMutexW(nullptr, TRUE, L"MonDock_UneSeuleFois");
+        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+        if (g_mutex) CloseHandle(g_mutex);
+        g_mutex = nullptr;
+        if (!afterUpdate || tries >= 50) return 0;
+        Sleep(200);
+    }
+    DeleteFileW((ExePath() + L".old").c_str());  // reste d'une mise à jour
 
     g_inst = inst;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -2838,6 +3171,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     UpdateRecycleBadges();
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_outlookThread = CreateThread(nullptr, 0, OutlookThread, nullptr, 0, nullptr);
+    SetTimer(g_ctrl, kTimerUpdate, g_autoInstall ? 2000 : 20000, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -2849,6 +3183,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_apps.clear();
     Gdiplus::GdiplusShutdown(g_gdiplusToken);
     CoUninitialize();
-    if (mutex) CloseHandle(mutex);
+    if (g_mutex) CloseHandle(g_mutex);
+    if (g_restartAfterUpdate) {  // lance la nouvelle version
+        std::wstring exe = ExePath();
+        std::wstring cmd = L"\"" + exe + L"\" /apres-maj";
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                           nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
     return 0;
 }

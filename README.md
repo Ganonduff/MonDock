@@ -2,11 +2,13 @@
 
 Un dock façon macOS pour Windows 11, en un seul petit programme (`MonDock.exe`).
 
-Contrairement au dock de Windhawk, il ne modifie pas la barre des tâches de l'intérieur de l'Explorateur : c'est une fenêtre à part posée en bas de l'écran. Il marche donc même là où Windhawk n'arrive pas à transformer la barre, et il n'a pas besoin des droits administrateur.
+MonDock ne modifie pas la barre des tâches de l'intérieur de l'Explorateur : c'est une fenêtre à part posée en bas de l'écran. Il ne dépend donc pas de la version de la barre des tâches de Windows, et il n'a pas besoin des droits administrateur.
+
+> **Mon installation** : en haut de l'écran, j'utilise le mod [Mac Island & Dock](https://windhawk.net/mods/mac-island-dock) de [Windhawk](https://windhawk.net) pour l'île façon macOS (heure, notifications, icônes de la zone de notification, apps réduites...). MonDock s'occupe du dock en bas. Les deux vont très bien ensemble, mais MonDock marche aussi tout seul.
 
 ## Installation
 
-1. Copie le dossier `MonDock` où tu veux (par exemple `C:\Windhawk\MonDock`).
+1. Télécharge `MonDock.exe` dans les [Releases](https://github.com/Ganonduff/MonDock/releases/latest) et mets-le dans un dossier à toi (par exemple `C:\Outils\MonDock`), où il peut écrire son `MonDock.ini`.
 2. Lance `MonDock.exe`. Windows SmartScreen peut avertir que l'exe n'est pas signé : *Informations complémentaires* → *Exécuter quand même*.
 3. Au premier lancement, le dock reprend les apps épinglées à ta barre des tâches.
 4. Clic droit sur le dock → **Dock** → coche **Lancer au démarrage de Windows**.
@@ -81,6 +83,16 @@ Nombre=3
 
 L'ordre se change en glissant les icônes ; tu peux aussi changer l'ordre des lignes `AppN`, puis *Recharger les réglages*. La section `[Etat]` est gérée par MonDock (ne pas modifier).
 
+## Mises à jour
+
+MonDock regarde les [Releases](https://github.com/Ganonduff/MonDock/releases) de ce dépôt 20 secondes après son lancement, puis toutes les 12 heures. Quand une nouvelle version existe, une annonce bleue apparaît au-dessus du dock (il ressort s'il était caché) : un clic dessus la télécharge, remplace `MonDock.exe` et relance le dock. Tes réglages (`MonDock.ini`) sont gardés.
+
+Dans le menu **Dock** : *Installer MonDock x.y.z* (quand une version est disponible), *Chercher les mises à jour automatiquement* et *Chercher une mise à jour maintenant*.
+
+Seul ce qui est publié dans les Releases de ce dépôt est installé, en https depuis GitHub. Le dossier de `MonDock.exe` doit être modifiable (pas dans `Program Files`).
+
+`MonDock.exe /maj-auto` installe une mise à jour trouvée sans rien demander.
+
 ## Si quelque chose tourne mal
 
 - Quitter le dock : clic droit → Dock → *Quitter MonDock*, ou `MonDock.exe /quitter`.
@@ -88,13 +100,15 @@ L'ordre se change en glissant les icônes ; tu peux aussi changer l'ordre des li
 
 ## Compiler
 
-C++17, Win32 + GDI+, aucune dépendance. Avec le compilateur LLVM-MinGW (par exemple celui fourni avec [Windhawk](https://windhawk.net), dans `C:\Windhawk\Compiler`) :
+C++17, Win32 + GDI+, aucune dépendance. Avec [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw) :
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Un autre emplacement du compilateur : `$env:CLANG = 'C:\llvm-mingw\bin\clang++.exe'` avant de lancer `build.ps1`.
+`build.ps1` prend `clang++` dans le PATH, sinon `C:\llvm-mingw\bin\clang++.exe`. Un autre emplacement : `$env:CLANG = 'D:\outils\llvm-mingw\bin\clang++.exe'` avant de lancer `build.ps1`.
+
+Pour publier une version : changer `kVersion` dans `main.cpp`, compiler, puis créer une Release `vX.Y.Z` avec `MonDock.exe` en pièce jointe.
 
 Fichiers : `main.cpp` (tout le code), `build.ps1`.
 
